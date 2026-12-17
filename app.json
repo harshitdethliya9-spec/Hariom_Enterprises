@@ -1,7 +1,8 @@
 {
   "expo": {
     "name": "Hariom Site Manager",
-    "slug": "hariom-site-manager",
+    "slug": "hariom-site-project",
+    "owner": "harshitdethliyas-team",
     "scheme": "hariom-site-manager",
     "version": "1.0.0",
     "orientation": "portrait",
