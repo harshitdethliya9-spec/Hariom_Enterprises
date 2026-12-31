@@ -1,5 +1,16 @@
+import {
+  addDoc,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  setDoc,
+} from 'firebase/firestore';
 import { Platform } from 'react-native';
-import { supabase } from '@/lib/supabase';
+import { firestoreDb } from '@/lib/firebase';
 import { AppData } from '@/types/site';
 
 export interface CloudStateRow {
@@ -21,6 +32,10 @@ export interface UserProfile {
   full_name: string | null;
   phone: string | null;
   email: string | null;
+}
+
+function stripUndefined<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export function normalizeAppData(raw: Partial<AppData> | null | undefined): AppData | null {
@@ -49,56 +64,56 @@ export async function upsertUserProfile(profile: {
   phone?: string;
   email?: string;
 }): Promise<void> {
-  if (!supabase) return;
-  const { error } = await supabase.from('profiles').upsert(
-    {
-      id: profile.id,
-      full_name: profile.fullName ?? null,
-      phone: profile.phone ?? null,
-      email: profile.email ?? null,
+  if (!firestoreDb) return;
+  try {
+    const payload: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
-  if (error) {
-    console.warn('Profile sync warning:', error.message);
+    };
+    if (profile.fullName) payload.full_name = profile.fullName;
+    if (profile.phone) payload.phone = profile.phone;
+    if (profile.email) payload.email = profile.email;
+
+    await setDoc(doc(firestoreDb, 'users', profile.id), payload, { merge: true });
+  } catch (err) {
+    console.warn('Profile sync warning:', err);
   }
 }
 
 export async function fetchUserProfile(userId: string): Promise<UserProfile | null> {
-  if (!supabase) return null;
-  const { data, error } = await supabase
-    .from('profiles')
-    .select('id, full_name, phone, email')
-    .eq('id', userId)
-    .maybeSingle();
-  if (error) {
-    console.warn('Fetch profile warning:', error.message);
+  if (!firestoreDb) return null;
+  try {
+    const snap = await getDoc(doc(firestoreDb, 'users', userId));
+    if (!snap.exists()) return null;
+    const d = snap.data() as Partial<UserProfile>;
+    return {
+      id: userId,
+      full_name: d.full_name ?? null,
+      phone: d.phone ?? null,
+      email: d.email ?? null,
+    };
+  } catch (err) {
+    console.warn('Fetch profile warning:', err);
     return null;
   }
-  return data;
 }
 
 export async function fetchCloudState(userId: string): Promise<CloudStateRow | null> {
-  if (!supabase) return null;
-  const { data, error } = await supabase
-    .from('site_cloud_state')
-    .select('user_id, data, updated_at, device_label')
-    .eq('user_id', userId)
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(error.message);
-  }
-  if (!data) return null;
-  const normalized = normalizeAppData(data.data as Partial<AppData>);
+  if (!firestoreDb) return null;
+  const snap = await getDoc(doc(firestoreDb, 'users', userId, 'app', 'cloud_state'));
+  if (!snap.exists()) return null;
+  const raw = snap.data() as {
+    data?: Partial<AppData>;
+    updated_at?: string;
+    device_label?: string;
+  };
+  const normalized = normalizeAppData(raw.data);
   if (!normalized) return null;
 
   return {
-    user_id: data.user_id,
+    user_id: userId,
     data: normalized,
-    updated_at: data.updated_at,
-    device_label: data.device_label,
+    updated_at: raw.updated_at || new Date().toISOString(),
+    device_label: raw.device_label ?? null,
   };
 }
 
@@ -107,21 +122,14 @@ export async function pushCloudState(
   appData: AppData,
   updatedAt: string
 ): Promise<void> {
-  if (!supabase) {
-    throw new Error('Supabase is not configured.');
+  if (!firestoreDb) {
+    throw new Error('Firebase is not configured.');
   }
-  const { error } = await supabase.from('site_cloud_state').upsert(
-    {
-      user_id: userId,
-      data: appData,
-      updated_at: updatedAt,
-      device_label: `${Platform.OS}-app`,
-    },
-    { onConflict: 'user_id' }
-  );
-  if (error) {
-    throw new Error(error.message);
-  }
+  await setDoc(doc(firestoreDb, 'users', userId, 'app', 'cloud_state'), {
+    data: stripUndefined(appData),
+    updated_at: updatedAt,
+    device_label: `${Platform.OS}-app`,
+  });
 }
 
 export async function createCloudSnapshot(
@@ -129,41 +137,39 @@ export async function createCloudSnapshot(
   appData: AppData,
   label = 'Manual Cloud Backup'
 ): Promise<void> {
-  if (!supabase) {
-    throw new Error('Supabase is not configured.');
+  if (!firestoreDb) {
+    throw new Error('Firebase is not configured.');
   }
-  const { error } = await supabase.from('site_backup_snapshots').insert({
-    user_id: userId,
+  await addDoc(collection(firestoreDb, 'users', userId, 'snapshots'), {
     label,
-    data: appData,
+    data: stripUndefined(appData),
+    created_at: new Date().toISOString(),
   });
-  if (error) {
-    throw new Error(error.message);
-  }
 }
 
 export async function listCloudSnapshots(userId: string): Promise<CloudSnapshotRow[]> {
-  if (!supabase) return [];
-  const { data, error } = await supabase
-    .from('site_backup_snapshots')
-    .select('id, label, data, created_at')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: false })
-    .limit(10);
-
-  if (error) {
-    throw new Error(error.message);
-  }
-  return (data ?? []).flatMap((row) => {
-    const normalized = normalizeAppData(row.data as Partial<AppData>);
-    if (!normalized) return [];
-    return [
-      {
-        id: row.id as string,
-        label: row.label as string,
-        data: normalized,
-        created_at: row.created_at as string,
-      },
-    ];
+  if (!firestoreDb) return [];
+  const q = query(
+    collection(firestoreDb, 'users', userId, 'snapshots'),
+    orderBy('created_at', 'desc'),
+    limit(10)
+  );
+  const snap = await getDocs(q);
+  const rows: CloudSnapshotRow[] = [];
+  snap.forEach((docSnap) => {
+    const raw = docSnap.data() as {
+      label?: string;
+      data?: Partial<AppData>;
+      created_at?: string;
+    };
+    const normalized = normalizeAppData(raw.data);
+    if (!normalized) return;
+    rows.push({
+      id: docSnap.id,
+      label: raw.label || 'Backup Snapshot',
+      data: normalized,
+      created_at: raw.created_at || new Date().toISOString(),
+    });
   });
+  return rows;
 }

@@ -33,8 +33,9 @@ export function ReportBackupModal({
     data,
     activeSite,
     selectedDate,
-    supabaseConfigured,
+    firebaseConfigured,
     user,
+    userProfile,
     syncStatus,
     syncError,
     lastSyncedAt,
@@ -67,8 +68,6 @@ export function ReportBackupModal({
       allSiteLedger: data.ledger.filter((l) => l.siteId === sid),
     });
   }, [activeSite, data, selectedDate]);
-
-  const userMeta = (user?.user_metadata || {}) as { full_name?: string; phone?: string };
 
   const handleShareWhatsApp = async () => {
     const encoded = encodeURIComponent(reportText);
@@ -112,7 +111,7 @@ export function ReportBackupModal({
     if (!user) return;
     setLoadingSnaps(true);
     try {
-      const list = await listCloudSnapshots(user.id);
+      const list = await listCloudSnapshots(user.uid);
       setSnapshots(list);
     } catch (err) {
       Alert.alert('Failed to Load Snapshots', err instanceof Error ? err.message : String(err));
@@ -231,7 +230,7 @@ export function ReportBackupModal({
 
   return (
     <FormModal visible={visible} title="Reports, Account & Cloud Backup" onClose={onClose}>
-      {supabaseConfigured && user ? (
+      {firebaseConfigured && user ? (
         <>
           <Text style={styles.sectionLabel}>Account & Auto Cloud Backup</Text>
           <View style={styles.accountBox}>
@@ -241,11 +240,11 @@ export function ReportBackupModal({
               </View>
               <View style={{ flex: 1 }}>
                 <Text style={styles.accountName}>
-                  {userMeta.full_name || user.email}
+                  {userProfile?.full_name || user.displayName || user.email}
                 </Text>
                 <Text style={styles.accountMeta}>
                   {user.email}
-                  {userMeta.phone ? ` • ${userMeta.phone}` : ''}
+                  {userProfile?.phone ? ` • ${userProfile.phone}` : ''}
                 </Text>
               </View>
               <Pressable onPress={handleSignOut} style={styles.signOutPill}>

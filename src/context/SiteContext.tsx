@@ -8,13 +8,23 @@ import React, {
   useState,
 } from 'react';
 import { AppState } from 'react-native';
-import type { Session, User } from '@supabase/supabase-js';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signOut as firebaseSignOut,
+  updateProfile,
+  User,
+} from 'firebase/auth';
+import { firebaseAuth, isFirebaseConfigured } from '@/lib/firebase';
 import {
   createCloudSnapshot,
   fetchCloudState,
+  fetchUserProfile,
   pushCloudState,
   upsertUserProfile,
+  UserProfile,
 } from '@/storage/cloudSync';
 import {
   clearLocalEnvelope,
@@ -43,15 +53,38 @@ export type SyncStatus = 'unconfigured' | 'idle' | 'syncing' | 'synced' | 'offli
 
 interface AuthResult {
   error?: string;
-  needsEmailConfirmation?: boolean;
+}
+
+function formatFirebaseAuthError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  switch (code) {
+    case 'auth/invalid-email':
+      return 'Invalid email address.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled.';
+    case 'auth/user-not-found':
+    case 'auth/wrong-password':
+    case 'auth/invalid-credential':
+      return 'Incorrect email or password.';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Please Sign In.';
+    case 'auth/weak-password':
+      return 'Password is too weak. Use at least 6 characters.';
+    case 'auth/network-request-failed':
+      return 'No internet connection. Please check mobile data or Wi-Fi and try again.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a minute and try again.';
+    default:
+      return err instanceof Error ? err.message : String(err);
+  }
 }
 
 interface SiteContextValue {
   loading: boolean;
   authLoading: boolean;
-  supabaseConfigured: boolean;
-  session: Session | null;
+  firebaseConfigured: boolean;
   user: User | null;
+  userProfile: UserProfile | null;
   syncStatus: SyncStatus;
   syncError: string | null;
   lastSyncedAt: string | null;
@@ -130,12 +163,13 @@ const SiteContext = createContext<SiteContextValue | null>(null);
 export function SiteProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<AppData>(() => createEmptyAppData());
   const [loading, setLoading] = useState(true);
-  const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
-  const [session, setSession] = useState<Session | null>(null);
+  const [authLoading, setAuthLoading] = useState(isFirebaseConfigured);
+  const [user, setUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayISO());
 
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(
-    isSupabaseConfigured ? 'idle' : 'unconfigured'
+    isFirebaseConfigured ? 'idle' : 'unconfigured'
   );
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
@@ -147,10 +181,8 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userIdRef = useRef<string | undefined>(undefined);
 
-  const user = session?.user ?? null;
-
   const pushToCloud = useCallback(async (uid: string, payload: AppData, updatedAt: string) => {
-    if (!isSupabaseConfigured || !supabase) return;
+    if (!isFirebaseConfigured) return;
     setSyncStatus('syncing');
     setSyncError(null);
     try {
@@ -176,7 +208,7 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
 
   const syncWithCloud = useCallback(
     async (uid: string) => {
-      if (!isSupabaseConfigured || !supabase) return;
+      if (!isFirebaseConfigured) return;
       setSyncStatus('syncing');
       setSyncError(null);
 
@@ -189,7 +221,6 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
         const cloudRow = await fetchCloudState(uid);
 
         if (localEnv.dirty) {
-          // Local device has offline entries waiting to upload
           await pushToCloud(uid, localEnv.data, localEnv.updatedAt);
           return;
         }
@@ -234,11 +265,11 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
     [pushToCloud]
   );
 
-  // Initialize Supabase session listener
+  // Initialize Firebase Auth state listener
   useEffect(() => {
     let active = true;
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured || !firebaseAuth) {
       loadLocalEnvelope().then((env) => {
         if (!active) return;
         dataRef.current = env.data;
@@ -252,22 +283,17 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
-    supabase.auth.getSession().then(({ data: sessionRes }) => {
+    const unsubscribe = onAuthStateChanged(firebaseAuth, (nextUser) => {
       if (!active) return;
-      const sess = sessionRes.session ?? null;
-      setSession(sess);
-      if (!sess) setLoading(false);
+      setUser(nextUser);
       setAuthLoading(false);
-    });
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (!active) return;
-      setSession(nextSession);
-      if (!nextSession) {
+      if (!nextUser) {
         const empty = createEmptyAppData();
         setData(empty);
         dataRef.current = empty;
         dirtyRef.current = false;
+        setUserProfile(null);
         setHasPendingChanges(false);
         setLastSyncedAt(null);
         setSyncStatus('idle');
@@ -277,17 +303,17 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       active = false;
-      listener.subscription.unsubscribe();
+      unsubscribe();
     };
   }, []);
 
-  // Load local data & trigger cloud sync whenever authenticated user changes
+  // Load local data & trigger Firestore sync whenever authenticated user changes
   useEffect(() => {
     let mounted = true;
-    const uid = user?.id;
+    const uid = user?.uid;
     userIdRef.current = uid;
 
-    if (!isSupabaseConfigured || !uid) {
+    if (!isFirebaseConfigured || !uid) {
       return;
     }
 
@@ -301,21 +327,33 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
       setLastSyncedAt(env.lastSyncedAt ?? null);
       setLoading(false);
 
-      // Ensure user profile exists & sync with Supabase
-      const meta = user?.user_metadata as { full_name?: string; phone?: string } | undefined;
-      upsertUserProfile({
-        id: uid,
-        fullName: meta?.full_name,
-        phone: meta?.phone,
-        email: user?.email,
-      });
+      const profile = await fetchUserProfile(uid);
+      if (mounted) {
+        if (profile) {
+          setUserProfile(profile);
+        } else {
+          const fallbackProfile: UserProfile = {
+            id: uid,
+            full_name: user?.displayName ?? null,
+            phone: null,
+            email: user?.email ?? null,
+          };
+          setUserProfile(fallbackProfile);
+          upsertUserProfile({
+            id: uid,
+            fullName: user?.displayName ?? undefined,
+            email: user?.email ?? undefined,
+          });
+        }
+      }
+
       await syncWithCloud(uid);
     });
 
     return () => {
       mounted = false;
     };
-  }, [user?.id, user?.email, user?.user_metadata, syncWithCloud]);
+  }, [user?.uid, user?.displayName, user?.email, syncWithCloud]);
 
   // Retry pending sync when app comes back to foreground
   useEffect(() => {
@@ -336,18 +374,18 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
         const uid = userIdRef.current;
         dataRef.current = next;
         updatedAtRef.current = nowIso;
-        dirtyRef.current = Boolean(uid && isSupabaseConfigured);
-        setHasPendingChanges(Boolean(uid && isSupabaseConfigured));
+        dirtyRef.current = Boolean(uid && isFirebaseConfigured);
+        setHasPendingChanges(Boolean(uid && isFirebaseConfigured));
 
         saveLocalEnvelope({
           userId: uid,
           data: next,
           updatedAt: nowIso,
-          dirty: Boolean(uid && isSupabaseConfigured),
+          dirty: Boolean(uid && isFirebaseConfigured),
           lastSyncedAt: lastSyncedAt ?? undefined,
         }).catch((err) => console.warn('Local save failed:', err));
 
-        if (uid && isSupabaseConfigured) {
+        if (uid && isFirebaseConfigured) {
           if (syncTimerRef.current) {
             clearTimeout(syncTimerRef.current);
           }
@@ -383,13 +421,13 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const signInWithEmail = useCallback(async (email: string, password: string): Promise<AuthResult> => {
-    if (!supabase) return { error: 'Cloud backend is not configured yet.' };
-    const { error } = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
-      password,
-    });
-    if (error) return { error: error.message };
-    return {};
+    if (!firebaseAuth) return { error: 'Cloud backend is not configured yet.' };
+    try {
+      await signInWithEmailAndPassword(firebaseAuth, email.trim().toLowerCase(), password);
+      return {};
+    } catch (err) {
+      return { error: formatFirebaseAuthError(err) };
+    }
   }, []);
 
   const signUpWithEmail = useCallback(
@@ -404,31 +442,44 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
       email: string;
       password: string;
     }): Promise<AuthResult> => {
-      if (!supabase) return { error: 'Cloud backend is not configured yet.' };
-      const { data: res, error } = await supabase.auth.signUp({
-        email: email.trim().toLowerCase(),
-        password,
-        options: {
-          data: {
-            full_name: fullName.trim(),
-            phone: phone.trim(),
-          },
-        },
-      });
-      if (error) return { error: error.message };
-      if (res.user && !res.session) {
-        return { needsEmailConfirmation: true };
+      if (!firebaseAuth) return { error: 'Cloud backend is not configured yet.' };
+      try {
+        const cleanEmail = email.trim().toLowerCase();
+        const cleanName = fullName.trim();
+        const cleanPhone = phone.trim();
+
+        const cred = await createUserWithEmailAndPassword(firebaseAuth, cleanEmail, password);
+        if (cleanName) {
+          await updateProfile(cred.user, { displayName: cleanName });
+        }
+        await upsertUserProfile({
+          id: cred.user.uid,
+          fullName: cleanName,
+          phone: cleanPhone,
+          email: cleanEmail,
+        });
+        setUserProfile({
+          id: cred.user.uid,
+          full_name: cleanName,
+          phone: cleanPhone,
+          email: cleanEmail,
+        });
+        return {};
+      } catch (err) {
+        return { error: formatFirebaseAuthError(err) };
       }
-      return {};
     },
     []
   );
 
   const sendPasswordReset = useCallback(async (email: string): Promise<AuthResult> => {
-    if (!supabase) return { error: 'Cloud backend is not configured yet.' };
-    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase());
-    if (error) return { error: error.message };
-    return {};
+    if (!firebaseAuth) return { error: 'Cloud backend is not configured yet.' };
+    try {
+      await sendPasswordResetEmail(firebaseAuth, email.trim().toLowerCase());
+      return {};
+    } catch (err) {
+      return { error: formatFirebaseAuthError(err) };
+    }
   }, []);
 
   const signOut = useCallback(async () => {
@@ -436,20 +487,21 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
     if (syncTimerRef.current) {
       clearTimeout(syncTimerRef.current);
     }
-    if (uid && dirtyRef.current && isSupabaseConfigured) {
+    if (uid && dirtyRef.current && isFirebaseConfigured) {
       try {
         await pushCloudState(uid, dataRef.current, updatedAtRef.current);
       } catch {
-        // Proceed with sign out even if offline; local cache stays safe if needed
+        // Proceed with sign out even if offline
       }
     }
     if (uid) {
       await clearLocalEnvelope(uid);
     }
-    if (supabase) {
-      await supabase.auth.signOut();
+    if (firebaseAuth) {
+      await firebaseSignOut(firebaseAuth);
     }
-    setSession(null);
+    setUser(null);
+    setUserProfile(null);
   }, []);
 
   const activeSite = useMemo<Site>(() => {
@@ -840,9 +892,9 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
     () => ({
       loading,
       authLoading,
-      supabaseConfigured: isSupabaseConfigured,
-      session,
+      firebaseConfigured: isFirebaseConfigured,
       user,
+      userProfile,
       syncStatus,
       syncError,
       lastSyncedAt,
@@ -885,8 +937,8 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
     [
       loading,
       authLoading,
-      session,
       user,
+      userProfile,
       syncStatus,
       syncError,
       lastSyncedAt,

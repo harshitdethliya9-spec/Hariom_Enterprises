@@ -21,7 +21,7 @@ type AuthMode = 'signin' | 'signup' | 'reset';
 
 export function AuthScreen() {
   const {
-    supabaseConfigured,
+    firebaseConfigured,
     signInWithEmail,
     signUpWithEmail,
     sendPasswordReset,
@@ -90,11 +90,6 @@ export function AuthScreen() {
       setBusy(false);
       if (res.error) {
         setErrorMsg(res.error);
-      } else if (res.needsEmailConfirmation) {
-        setInfoMsg(
-          'Account created! Please open the verification link sent to your email, then come back and Sign In.'
-        );
-        setMode('signin');
       }
       return;
     }
@@ -131,18 +126,18 @@ export function AuthScreen() {
             </Text>
           </View>
 
-          {!supabaseConfigured ? (
+          {!firebaseConfigured ? (
             <View style={styles.card}>
               <View style={styles.warnHeader}>
                 <Ionicons name="cloud-offline-outline" size={22} color={COLORS.amber} />
                 <Text style={styles.warnTitle}>Cloud Backend Setup Required</Text>
               </View>
               <Text style={styles.warnBody}>
-                Supabase URL and Publishable Key are not configured yet. Run{' '}
-                <Text style={styles.codeText}>eas integrations:supabase:connect</Text> or set{' '}
-                <Text style={styles.codeText}>EXPO_PUBLIC_SUPABASE_URL</Text> and{' '}
-                <Text style={styles.codeText}>EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY</Text> in{' '}
-                <Text style={styles.codeText}>.env.local</Text>.
+                Firebase environment variables are not configured yet. Add{' '}
+                <Text style={styles.codeText}>EXPO_PUBLIC_FIREBASE_API_KEY</Text>,{' '}
+                <Text style={styles.codeText}>EXPO_PUBLIC_FIREBASE_PROJECT_ID</Text>, and{' '}
+                <Text style={styles.codeText}>EXPO_PUBLIC_FIREBASE_APP_ID</Text> to{' '}
+                <Text style={styles.codeText}>.env.local</Text> and EAS environment variables.
               </Text>
             </View>
           ) : (

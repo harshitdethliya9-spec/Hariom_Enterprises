@@ -8,7 +8,7 @@ import { SiteProvider, useSite } from '@/context/SiteContext';
 import { COLORS } from '@/theme/colors';
 
 function RootNavigator() {
-  const { authLoading, supabaseConfigured, session } = useSite();
+  const { authLoading, firebaseConfigured, user } = useSite();
 
   if (authLoading) {
     return (
@@ -19,7 +19,7 @@ function RootNavigator() {
     );
   }
 
-  if (supabaseConfigured && !session) {
+  if (firebaseConfigured && !user) {
     return <AuthScreen />;
   }
 
