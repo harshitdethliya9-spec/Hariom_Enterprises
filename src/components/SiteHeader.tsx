@@ -17,6 +17,8 @@ export function SiteHeader({ subtitle }: { subtitle?: string }) {
     setActiveSiteId,
     addSite,
     deleteSite,
+    syncStatus,
+    hasPendingChanges,
   } = useSite();
 
   const [siteModalOpen, setSiteModalOpen] = useState(false);
@@ -107,7 +109,25 @@ export function SiteHeader({ subtitle }: { subtitle?: string }) {
             onPress={() => setReportModalOpen(true)}
             style={({ pressed }) => [styles.reportBtn, { opacity: pressed ? 0.8 : 1 }]}
           >
-            <Ionicons name="share-outline" size={16} color={COLORS.white} />
+            <Ionicons
+              name={
+                syncStatus === 'synced' && !hasPendingChanges
+                  ? 'cloud-done-outline'
+                  : syncStatus === 'syncing'
+                  ? 'sync-outline'
+                  : syncStatus === 'offline' || hasPendingChanges
+                  ? 'cloud-offline-outline'
+                  : 'share-outline'
+              }
+              size={16}
+              color={
+                syncStatus === 'synced' && !hasPendingChanges
+                  ? '#4ADE80'
+                  : syncStatus === 'offline' || hasPendingChanges
+                  ? '#FBBF24'
+                  : COLORS.white
+              }
+            />
             <Text style={styles.reportBtnText}>Report</Text>
           </Pressable>
         </View>

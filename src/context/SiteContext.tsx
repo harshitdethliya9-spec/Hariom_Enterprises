@@ -1,4 +1,28 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { AppState } from 'react-native';
+import type { Session, User } from '@supabase/supabase-js';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  createCloudSnapshot,
+  fetchCloudState,
+  pushCloudState,
+  upsertUserProfile,
+} from '@/storage/cloudSync';
+import {
+  clearLocalEnvelope,
+  createEmptyAppData,
+  hasMeaningfulRecords,
+  loadLocalEnvelope,
+  saveLocalEnvelope,
+} from '@/storage/siteStorage';
 import {
   AppData,
   AttendanceRecord,
@@ -13,21 +37,44 @@ import {
   Site,
   Worker,
 } from '@/types/site';
-import {
-  createEmptyAppData,
-  createSampleAppData,
-  loadAppData,
-  saveAppData,
-} from '@/storage/siteStorage';
 import { createId, getTodayISO } from '@/utils/format';
+
+export type SyncStatus = 'unconfigured' | 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+
+interface AuthResult {
+  error?: string;
+  needsEmailConfirmation?: boolean;
+}
 
 interface SiteContextValue {
   loading: boolean;
+  authLoading: boolean;
+  supabaseConfigured: boolean;
+  session: Session | null;
+  user: User | null;
+  syncStatus: SyncStatus;
+  syncError: string | null;
+  lastSyncedAt: string | null;
+  hasPendingChanges: boolean;
+
   data: AppData;
   activeSite: Site;
   selectedDate: string;
   setSelectedDate: (date: string) => void;
   setActiveSiteId: (siteId: string) => void;
+
+  // Auth & Cloud Sync
+  signInWithEmail: (email: string, password: string) => Promise<AuthResult>;
+  signUpWithEmail: (input: {
+    fullName: string;
+    phone: string;
+    email: string;
+    password: string;
+  }) => Promise<AuthResult>;
+  sendPasswordReset: (email: string) => Promise<AuthResult>;
+  signOut: () => Promise<void>;
+  syncNow: () => Promise<void>;
+  saveCloudSnapshot: (label?: string) => Promise<void>;
 
   // Site management
   addSite: (input: Omit<Site, 'id' | 'createdAt'>) => string;
@@ -76,7 +123,6 @@ interface SiteContextValue {
   // Backup / Reset
   replaceAllData: (nextData: AppData) => void;
   resetToEmptySite: (siteName?: string) => void;
-  resetToSampleData: () => void;
 }
 
 const SiteContext = createContext<SiteContextValue | null>(null);
@@ -84,27 +130,326 @@ const SiteContext = createContext<SiteContextValue | null>(null);
 export function SiteProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<AppData>(() => createEmptyAppData());
   const [loading, setLoading] = useState(true);
+  const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
+  const [session, setSession] = useState<Session | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayISO());
 
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(
+    isSupabaseConfigured ? 'idle' : 'unconfigured'
+  );
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [hasPendingChanges, setHasPendingChanges] = useState(false);
+
+  const dataRef = useRef<AppData>(data);
+  const updatedAtRef = useRef<string>(new Date(0).toISOString());
+  const dirtyRef = useRef<boolean>(false);
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userIdRef = useRef<string | undefined>(undefined);
+
+  const user = session?.user ?? null;
+
+  const pushToCloud = useCallback(async (uid: string, payload: AppData, updatedAt: string) => {
+    if (!isSupabaseConfigured || !supabase) return;
+    setSyncStatus('syncing');
+    setSyncError(null);
+    try {
+      await pushCloudState(uid, payload, updatedAt);
+      const syncedIso = new Date().toISOString();
+      dirtyRef.current = false;
+      setHasPendingChanges(false);
+      setLastSyncedAt(syncedIso);
+      setSyncStatus('synced');
+      await saveLocalEnvelope({
+        userId: uid,
+        data: payload,
+        updatedAt,
+        dirty: false,
+        lastSyncedAt: syncedIso,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setSyncStatus('offline');
+      setSyncError(msg);
+    }
+  }, []);
+
+  const syncWithCloud = useCallback(
+    async (uid: string) => {
+      if (!isSupabaseConfigured || !supabase) return;
+      setSyncStatus('syncing');
+      setSyncError(null);
+
+      try {
+        const localEnv = await loadLocalEnvelope(uid);
+        dataRef.current = localEnv.data;
+        updatedAtRef.current = localEnv.updatedAt;
+        dirtyRef.current = localEnv.dirty;
+
+        const cloudRow = await fetchCloudState(uid);
+
+        if (localEnv.dirty) {
+          // Local device has offline entries waiting to upload
+          await pushToCloud(uid, localEnv.data, localEnv.updatedAt);
+          return;
+        }
+
+        if (cloudRow) {
+          const cloudTime = Date.parse(cloudRow.updated_at) || 0;
+          const localTime = Date.parse(localEnv.updatedAt) || 0;
+          const localIsEmpty = !hasMeaningfulRecords(localEnv.data);
+
+          if (cloudTime > localTime || localIsEmpty) {
+            const syncedIso = new Date().toISOString();
+            dataRef.current = cloudRow.data;
+            updatedAtRef.current = cloudRow.updated_at;
+            dirtyRef.current = false;
+            setData(cloudRow.data);
+            setHasPendingChanges(false);
+            setLastSyncedAt(syncedIso);
+            setSyncStatus('synced');
+            await saveLocalEnvelope({
+              userId: uid,
+              data: cloudRow.data,
+              updatedAt: cloudRow.updated_at,
+              dirty: false,
+              lastSyncedAt: syncedIso,
+            });
+            return;
+          }
+        }
+
+        if (hasMeaningfulRecords(localEnv.data)) {
+          await pushToCloud(uid, localEnv.data, localEnv.updatedAt);
+        } else {
+          setSyncStatus('synced');
+          setLastSyncedAt(localEnv.lastSyncedAt ?? new Date().toISOString());
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSyncStatus('offline');
+        setSyncError(msg);
+      }
+    },
+    [pushToCloud]
+  );
+
+  // Initialize Supabase session listener
   useEffect(() => {
-    let mounted = true;
-    loadAppData().then((loaded) => {
-      if (mounted) {
-        setData(loaded);
+    let active = true;
+
+    if (!isSupabaseConfigured || !supabase) {
+      loadLocalEnvelope().then((env) => {
+        if (!active) return;
+        dataRef.current = env.data;
+        updatedAtRef.current = env.updatedAt;
+        dirtyRef.current = env.dirty;
+        setData(env.data);
+        setLoading(false);
+      });
+      return () => {
+        active = false;
+      };
+    }
+
+    supabase.auth.getSession().then(({ data: sessionRes }) => {
+      if (!active) return;
+      const sess = sessionRes.session ?? null;
+      setSession(sess);
+      if (!sess) setLoading(false);
+      setAuthLoading(false);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!active) return;
+      setSession(nextSession);
+      if (!nextSession) {
+        const empty = createEmptyAppData();
+        setData(empty);
+        dataRef.current = empty;
+        dirtyRef.current = false;
+        setHasPendingChanges(false);
+        setLastSyncedAt(null);
+        setSyncStatus('idle');
         setLoading(false);
       }
     });
+
     return () => {
-      mounted = false;
+      active = false;
+      listener.subscription.unsubscribe();
     };
   }, []);
 
-  const updateData = useCallback((updater: (prev: AppData) => AppData) => {
-    setData((prev) => {
-      const next = updater(prev);
-      saveAppData(next).catch((err) => console.warn('Save failed:', err));
-      return next;
+  // Load local data & trigger cloud sync whenever authenticated user changes
+  useEffect(() => {
+    let mounted = true;
+    const uid = user?.id;
+    userIdRef.current = uid;
+
+    if (!isSupabaseConfigured || !uid) {
+      return;
+    }
+
+    loadLocalEnvelope(uid).then(async (env) => {
+      if (!mounted) return;
+      dataRef.current = env.data;
+      updatedAtRef.current = env.updatedAt;
+      dirtyRef.current = env.dirty;
+      setData(env.data);
+      setHasPendingChanges(env.dirty);
+      setLastSyncedAt(env.lastSyncedAt ?? null);
+      setLoading(false);
+
+      // Ensure user profile exists & sync with Supabase
+      const meta = user?.user_metadata as { full_name?: string; phone?: string } | undefined;
+      upsertUserProfile({
+        id: uid,
+        fullName: meta?.full_name,
+        phone: meta?.phone,
+        email: user?.email,
+      });
+      await syncWithCloud(uid);
     });
+
+    return () => {
+      mounted = false;
+    };
+  }, [user?.id, user?.email, user?.user_metadata, syncWithCloud]);
+
+  // Retry pending sync when app comes back to foreground
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      const uid = userIdRef.current;
+      if (state === 'active' && uid && dirtyRef.current) {
+        pushToCloud(uid, dataRef.current, updatedAtRef.current);
+      }
+    });
+    return () => sub.remove();
+  }, [pushToCloud]);
+
+  const updateData = useCallback(
+    (updater: (prev: AppData) => AppData) => {
+      setData((prev) => {
+        const next = updater(prev);
+        const nowIso = new Date().toISOString();
+        const uid = userIdRef.current;
+        dataRef.current = next;
+        updatedAtRef.current = nowIso;
+        dirtyRef.current = Boolean(uid && isSupabaseConfigured);
+        setHasPendingChanges(Boolean(uid && isSupabaseConfigured));
+
+        saveLocalEnvelope({
+          userId: uid,
+          data: next,
+          updatedAt: nowIso,
+          dirty: Boolean(uid && isSupabaseConfigured),
+          lastSyncedAt: lastSyncedAt ?? undefined,
+        }).catch((err) => console.warn('Local save failed:', err));
+
+        if (uid && isSupabaseConfigured) {
+          if (syncTimerRef.current) {
+            clearTimeout(syncTimerRef.current);
+          }
+          syncTimerRef.current = setTimeout(() => {
+            pushToCloud(uid, next, nowIso);
+          }, 1200);
+        }
+
+        return next;
+      });
+    },
+    [lastSyncedAt, pushToCloud]
+  );
+
+  const syncNow = useCallback(async () => {
+    const uid = userIdRef.current;
+    if (!uid) return;
+    await syncWithCloud(uid);
+  }, [syncWithCloud]);
+
+  const saveCloudSnapshot = useCallback(async (label?: string) => {
+    const uid = userIdRef.current;
+    if (!uid) {
+      throw new Error('Sign in required to save a cloud backup snapshot.');
+    }
+    await pushCloudState(uid, dataRef.current, updatedAtRef.current);
+    await createCloudSnapshot(uid, dataRef.current, label);
+    const syncedIso = new Date().toISOString();
+    dirtyRef.current = false;
+    setHasPendingChanges(false);
+    setLastSyncedAt(syncedIso);
+    setSyncStatus('synced');
+  }, []);
+
+  const signInWithEmail = useCallback(async (email: string, password: string): Promise<AuthResult> => {
+    if (!supabase) return { error: 'Cloud backend is not configured yet.' };
+    const { error } = await supabase.auth.signInWithPassword({
+      email: email.trim().toLowerCase(),
+      password,
+    });
+    if (error) return { error: error.message };
+    return {};
+  }, []);
+
+  const signUpWithEmail = useCallback(
+    async ({
+      fullName,
+      phone,
+      email,
+      password,
+    }: {
+      fullName: string;
+      phone: string;
+      email: string;
+      password: string;
+    }): Promise<AuthResult> => {
+      if (!supabase) return { error: 'Cloud backend is not configured yet.' };
+      const { data: res, error } = await supabase.auth.signUp({
+        email: email.trim().toLowerCase(),
+        password,
+        options: {
+          data: {
+            full_name: fullName.trim(),
+            phone: phone.trim(),
+          },
+        },
+      });
+      if (error) return { error: error.message };
+      if (res.user && !res.session) {
+        return { needsEmailConfirmation: true };
+      }
+      return {};
+    },
+    []
+  );
+
+  const sendPasswordReset = useCallback(async (email: string): Promise<AuthResult> => {
+    if (!supabase) return { error: 'Cloud backend is not configured yet.' };
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase());
+    if (error) return { error: error.message };
+    return {};
+  }, []);
+
+  const signOut = useCallback(async () => {
+    const uid = userIdRef.current;
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+    }
+    if (uid && dirtyRef.current && isSupabaseConfigured) {
+      try {
+        await pushCloudState(uid, dataRef.current, updatedAtRef.current);
+      } catch {
+        // Proceed with sign out even if offline; local cache stays safe if needed
+      }
+    }
+    if (uid) {
+      await clearLocalEnvelope(uid);
+    }
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    setSession(null);
   }, []);
 
   const activeSite = useMemo<Site>(() => {
@@ -491,18 +836,28 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
     [updateData]
   );
 
-  const resetToSampleData = useCallback(() => {
-    updateData(() => createSampleAppData());
-  }, [updateData]);
-
   const value = useMemo<SiteContextValue>(
     () => ({
       loading,
+      authLoading,
+      supabaseConfigured: isSupabaseConfigured,
+      session,
+      user,
+      syncStatus,
+      syncError,
+      lastSyncedAt,
+      hasPendingChanges,
       data,
       activeSite,
       selectedDate,
       setSelectedDate,
       setActiveSiteId,
+      signInWithEmail,
+      signUpWithEmail,
+      sendPasswordReset,
+      signOut,
+      syncNow,
+      saveCloudSnapshot,
       addSite,
       updateSite,
       deleteSite,
@@ -526,14 +881,26 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
       deleteLedgerEntry,
       replaceAllData,
       resetToEmptySite,
-      resetToSampleData,
     }),
     [
       loading,
+      authLoading,
+      session,
+      user,
+      syncStatus,
+      syncError,
+      lastSyncedAt,
+      hasPendingChanges,
       data,
       activeSite,
       selectedDate,
       setActiveSiteId,
+      signInWithEmail,
+      signUpWithEmail,
+      sendPasswordReset,
+      signOut,
+      syncNow,
+      saveCloudSnapshot,
       addSite,
       updateSite,
       deleteSite,
@@ -557,7 +924,6 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
       deleteLedgerEntry,
       replaceAllData,
       resetToEmptySite,
-      resetToSampleData,
     ]
   );
 

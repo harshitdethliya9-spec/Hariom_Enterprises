@@ -4,9 +4,32 @@ import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { Platform } from 'react-native';
 import { AppData } from '@/types/site';
-import { createId, csvEscape, getTodayISO, shiftDateISO } from '@/utils/format';
+import { createId, csvEscape, getTodayISO } from '@/utils/format';
 
-const STORAGE_KEY = '@hariom_site_manager_v1';
+const LEGACY_STORAGE_KEY = '@hariom_site_manager_v1';
+const ENVELOPE_KEY_PREFIX = '@hariom_site_cloud_v2_';
+
+export interface LocalEnvelope {
+  userId?: string;
+  data: AppData;
+  updatedAt: string;
+  dirty: boolean;
+  lastSyncedAt?: string;
+}
+
+export function hasMeaningfulRecords(data: AppData): boolean {
+  return (
+    data.sites.length > 1 ||
+    data.workers.length > 0 ||
+    data.attendance.length > 0 ||
+    data.civilWorks.length > 0 ||
+    data.pipeLayings.length > 0 ||
+    data.connections.length > 0 ||
+    data.jcbRunning.length > 0 ||
+    data.jcbDiesel.length > 0 ||
+    data.ledger.length > 0
+  );
+}
 
 export function createEmptyAppData(siteName = 'My Construction Site'): AppData {
   const today = getTodayISO();
@@ -45,293 +68,103 @@ export function createEmptyAppData(siteName = 'My Construction Site'): AppData {
   };
 }
 
-export function createSampleAppData(): AppData {
-  const today = getTodayISO();
-  const yesterday = shiftDateISO(today, -1);
-  const nowIso = new Date().toISOString();
+function envelopeKey(userId?: string): string {
+  return `${ENVELOPE_KEY_PREFIX}${userId || 'local'}`;
+}
 
-  const site1Id = 'site_ward12';
-  const site2Id = 'site_sector4';
-  const jcb1Id = 'jcb_3dx_1';
-  const jcb2Id = 'jcb_3dx_2';
-
-  const w1 = 'wrk_ramu';
-  const w2 = 'wrk_suresh';
-  const w3 = 'wrk_mahesh';
-  const w4 = 'wrk_raju';
-  const w5 = 'wrk_vijay';
-
+function normalizeParsedAppData(parsed: Partial<AppData> | null | undefined): AppData | null {
+  if (!parsed || !Array.isArray(parsed.sites) || parsed.sites.length === 0) {
+    return null;
+  }
   return {
-    version: 1,
-    activeSiteId: site1Id,
-    sites: [
-      {
-        id: site1Id,
-        name: 'Ward 12 Pipeline Project',
-        location: 'Sector 12, Main Road',
-        clientName: 'Municipal Water Board',
-        startDate: shiftDateISO(today, -15),
-        status: 'active',
-        notes: 'HDPE & DI water distribution line + HSC connections',
-        createdAt: nowIso,
-      },
-      {
-        id: site2Id,
-        name: 'NH-48 Cross Drain & Line',
-        location: 'Industrial Phase II',
-        clientName: 'PWD Civil Works',
-        startDate: shiftDateISO(today, -30),
-        status: 'active',
-        notes: '200mm & 315mm main line',
-        createdAt: nowIso,
-      },
-    ],
-    workers: [
-      { id: w1, siteId: site1Id, name: 'Ramu Yadav', role: 'Mason', dailyWage: 750, phone: '9876501001', active: true },
-      { id: w2, siteId: site1Id, name: 'Suresh Kumar', role: 'Fitter', dailyWage: 800, phone: '9876501002', active: true },
-      { id: w3, siteId: site1Id, name: 'Mahesh Patel', role: 'Helper', dailyWage: 550, phone: '9876501003', active: true },
-      { id: w4, siteId: site1Id, name: 'Raju Verma', role: 'Helper', dailyWage: 550, active: true },
-      { id: w5, siteId: site1Id, name: 'Vijay Singh', role: 'Plumber', dailyWage: 750, active: true },
-      { id: 'wrk_anil', siteId: site2Id, name: 'Anil Sharma', role: 'Supervisor', dailyWage: 950, active: true },
-    ],
-    attendance: [
-      { id: 'att_1', siteId: site1Id, date: today, workerId: w1, status: 'present', overtimeHours: 0, advancePaid: 0 },
-      { id: 'att_2', siteId: site1Id, date: today, workerId: w2, status: 'present', overtimeHours: 1, advancePaid: 500 },
-      { id: 'att_3', siteId: site1Id, date: today, workerId: w3, status: 'present', overtimeHours: 0, advancePaid: 0 },
-      { id: 'att_4', siteId: site1Id, date: today, workerId: w4, status: 'half', overtimeHours: 0, advancePaid: 200 },
-      { id: 'att_5', siteId: site1Id, date: today, workerId: w5, status: 'present', overtimeHours: 0, advancePaid: 0 },
-      { id: 'att_y1', siteId: site1Id, date: yesterday, workerId: w1, status: 'present', overtimeHours: 0, advancePaid: 0 },
-      { id: 'att_y2', siteId: site1Id, date: yesterday, workerId: w2, status: 'present', overtimeHours: 0, advancePaid: 0 },
-      { id: 'att_y3', siteId: site1Id, date: yesterday, workerId: w3, status: 'present', overtimeHours: 0, advancePaid: 0 },
-    ],
-    civilWorks: [
-      {
-        id: 'cw_1',
-        siteId: site1Id,
-        date: today,
-        category: 'cc_cutting',
-        meters: 68,
-        chainage: 'CH 120m - 188m',
-        note: 'Road edge saw cutting',
-        createdAt: nowIso,
-      },
-      {
-        id: 'cw_2',
-        siteId: site1Id,
-        date: today,
-        category: 'cc_breaking',
-        meters: 52,
-        chainage: 'CH 120m - 172m',
-        note: 'Trench concrete breaking',
-        createdAt: nowIso,
-      },
-      {
-        id: 'cw_3',
-        siteId: site1Id,
-        date: yesterday,
-        category: 'cc_cutting',
-        meters: 55,
-        chainage: 'CH 65m - 120m',
-        createdAt: nowIso,
-      },
-    ],
-    pipeLayings: [
-      {
-        id: 'pl_1',
-        siteId: site1Id,
-        date: today,
-        diameterMm: 160,
-        diameterLabel: '160 mm',
-        material: 'HDPE',
-        meters: 48,
-        chainage: 'Lane 3',
-        note: 'Jointing & pressure check ok',
-        createdAt: nowIso,
-      },
-      {
-        id: 'pl_2',
-        siteId: site1Id,
-        date: today,
-        diameterMm: 110,
-        diameterLabel: '110 mm',
-        material: 'PVC',
-        meters: 36,
-        chainage: 'Cross Street B',
-        createdAt: nowIso,
-      },
-      {
-        id: 'pl_3',
-        siteId: site1Id,
-        date: yesterday,
-        diameterMm: 200,
-        diameterLabel: '200 mm',
-        material: 'DI',
-        meters: 42,
-        chainage: 'Main Feeder',
-        createdAt: nowIso,
-      },
-    ],
-    connections: [
-      {
-        id: 'con_1',
-        siteId: site1Id,
-        date: today,
-        connectionType: 'House Service Connection (HSC)',
-        diameterLabel: '20 mm / 110 mm',
-        count: 9,
-        note: 'Lane 3 houses #14-#22',
-        createdAt: nowIso,
-      },
-      {
-        id: 'con_2',
-        siteId: site1Id,
-        date: today,
-        connectionType: 'Sluice Valve',
-        diameterLabel: '160 mm',
-        count: 2,
-        note: 'Junction chamber 2',
-        createdAt: nowIso,
-      },
-    ],
-    jcbMachines: [
-      { id: jcb1Id, siteId: site1Id, name: 'JCB 3DX #1', registrationNo: 'RJ-14-EA-4821', hourlyRate: 1100 },
-      { id: jcb2Id, siteId: site2Id, name: 'JCB 3DX #2', registrationNo: 'RJ-14-EA-9910', hourlyRate: 1150 },
-    ],
-    jcbRunning: [
-      {
-        id: 'jr_1',
-        siteId: site1Id,
-        date: today,
-        machineId: jcb1Id,
-        machineName: 'JCB 3DX #1',
-        startHmr: 2410.5,
-        endHmr: 2417.0,
-        hours: 6.5,
-        hourlyRate: 1100,
-        operatorName: 'Karan',
-        workDescription: 'Trench excavation & backfilling Lane 3',
-        createdAt: nowIso,
-      },
-      {
-        id: 'jr_2',
-        siteId: site1Id,
-        date: yesterday,
-        machineId: jcb1Id,
-        machineName: 'JCB 3DX #1',
-        startHmr: 2403.0,
-        endHmr: 2410.5,
-        hours: 7.5,
-        hourlyRate: 1100,
-        operatorName: 'Karan',
-        workDescription: 'Main road CC debris shifting',
-        createdAt: nowIso,
-      },
-    ],
-    jcbDiesel: [
-      {
-        id: 'jd_1',
-        siteId: site1Id,
-        date: today,
-        machineId: jcb1Id,
-        machineName: 'JCB 3DX #1',
-        liters: 45,
-        ratePerLiter: 94.5,
-        totalAmount: 4252.5,
-        hmrAtFill: 2412.0,
-        paymentMode: 'Cash',
-        vendorOrSlip: 'HP Pump #402',
-        createdAt: nowIso,
-      },
-    ],
-    ledger: [
-      {
-        id: 'led_1',
-        siteId: site1Id,
-        date: yesterday,
-        type: 'credit',
-        category: 'Owner / Office Advance',
-        partyName: 'Hariom Head Office',
-        amount: 50000,
-        paymentMode: 'Bank',
-        note: 'Weekly site working fund',
-        createdAt: nowIso,
-      },
-      {
-        id: 'led_2',
-        siteId: site1Id,
-        date: today,
-        type: 'debit',
-        category: 'Diesel / Fuel',
-        partyName: 'HP Highway Pump',
-        amount: 4252.5,
-        paymentMode: 'Cash',
-        note: 'JCB 45L diesel slip #402',
-        createdAt: nowIso,
-      },
-      {
-        id: 'led_3',
-        siteId: site1Id,
-        date: today,
-        type: 'debit',
-        category: 'Pipes & Fittings',
-        partyName: 'Shree Balaji Hardware',
-        amount: 6850,
-        paymentMode: 'UPI',
-        note: 'Saddle clamps, elbows & GI couplers',
-        createdAt: nowIso,
-      },
-      {
-        id: 'led_4',
-        siteId: site1Id,
-        date: today,
-        type: 'credit',
-        category: 'Client Bill Payment',
-        partyName: 'Municipal Running Bill #1',
-        amount: 25000,
-        paymentMode: 'Bank',
-        note: 'Part payment cleared',
-        createdAt: nowIso,
-      },
-    ],
+    version: parsed.version ?? 1,
+    activeSiteId: parsed.activeSiteId || parsed.sites[0].id,
+    sites: parsed.sites,
+    workers: parsed.workers ?? [],
+    attendance: parsed.attendance ?? [],
+    civilWorks: parsed.civilWorks ?? [],
+    pipeLayings: parsed.pipeLayings ?? [],
+    connections: parsed.connections ?? [],
+    jcbMachines: parsed.jcbMachines ?? [],
+    jcbRunning: parsed.jcbRunning ?? [],
+    jcbDiesel: parsed.jcbDiesel ?? [],
+    ledger: parsed.ledger ?? [],
   };
 }
 
-export async function loadAppData(): Promise<AppData> {
+export async function loadLocalEnvelope(userId?: string): Promise<LocalEnvelope> {
   try {
-    const raw = await AsyncStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      const initial = createSampleAppData();
-      await saveAppData(initial);
-      return initial;
+    const raw = await AsyncStorage.getItem(envelopeKey(userId));
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LocalEnvelope>;
+      const normalized = normalizeParsedAppData(parsed.data);
+      if (normalized) {
+        return {
+          userId,
+          data: normalized,
+          updatedAt: parsed.updatedAt || new Date().toISOString(),
+          dirty: Boolean(parsed.dirty),
+          lastSyncedAt: parsed.lastSyncedAt,
+        };
+      }
     }
-    const parsed = JSON.parse(raw) as Partial<AppData>;
-    if (!parsed || !Array.isArray(parsed.sites) || parsed.sites.length === 0) {
-      const fallback = createSampleAppData();
-      await saveAppData(fallback);
-      return fallback;
+
+    // One-time migration from legacy v1 storage if user had existing real entries
+    if (userId) {
+      const legacyRaw = await AsyncStorage.getItem(LEGACY_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacyData = normalizeParsedAppData(JSON.parse(legacyRaw) as Partial<AppData>);
+        if (legacyData && hasMeaningfulRecords(legacyData)) {
+          // Only migrate if it wasn't the untouched default sample site
+          const isUntouchedSample =
+            legacyData.sites.some((s) => s.id === 'site_ward12') &&
+            legacyData.workers.length === 6 &&
+            legacyData.ledger.length === 4;
+          if (!isUntouchedSample) {
+            const migrated: LocalEnvelope = {
+              userId,
+              data: legacyData,
+              updatedAt: new Date().toISOString(),
+              dirty: true,
+            };
+            await saveLocalEnvelope(migrated);
+            await AsyncStorage.removeItem(LEGACY_STORAGE_KEY);
+            return migrated;
+          }
+        }
+      }
     }
-    return {
-      version: parsed.version ?? 1,
-      activeSiteId: parsed.activeSiteId || parsed.sites[0].id,
-      sites: parsed.sites,
-      workers: parsed.workers ?? [],
-      attendance: parsed.attendance ?? [],
-      civilWorks: parsed.civilWorks ?? [],
-      pipeLayings: parsed.pipeLayings ?? [],
-      connections: parsed.connections ?? [],
-      jcbMachines: parsed.jcbMachines ?? [],
-      jcbRunning: parsed.jcbRunning ?? [],
-      jcbDiesel: parsed.jcbDiesel ?? [],
-      ledger: parsed.ledger ?? [],
-    };
   } catch (err) {
-    console.warn('Failed to load site data, using empty state:', err);
-    return createEmptyAppData();
+    console.warn('Failed to load local site data:', err);
   }
+
+  return {
+    userId,
+    data: createEmptyAppData(),
+    updatedAt: new Date(0).toISOString(),
+    dirty: false,
+  };
+}
+
+export async function saveLocalEnvelope(envelope: LocalEnvelope): Promise<void> {
+  await AsyncStorage.setItem(envelopeKey(envelope.userId), JSON.stringify(envelope));
+}
+
+export async function clearLocalEnvelope(userId?: string): Promise<void> {
+  await AsyncStorage.removeItem(envelopeKey(userId));
+}
+
+export async function loadAppData(): Promise<AppData> {
+  const env = await loadLocalEnvelope();
+  return env.data;
 }
 
 export async function saveAppData(data: AppData): Promise<void> {
-  await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  await saveLocalEnvelope({
+    data,
+    updatedAt: new Date().toISOString(),
+    dirty: false,
+  });
 }
 
 async function shareTextFile(filename: string, content: string, mimeType: string): Promise<void> {
