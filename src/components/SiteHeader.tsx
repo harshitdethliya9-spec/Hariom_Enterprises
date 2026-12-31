@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Alert, Image, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { ReportBackupModal } from '@/components/ReportBackupModal';
@@ -89,9 +89,11 @@ export function SiteHeader({ subtitle }: { subtitle?: string }) {
             onPress={() => setSiteModalOpen(true)}
             style={({ pressed }) => [styles.siteBtn, { opacity: pressed ? 0.85 : 1 }]}
           >
-            <View style={styles.siteIconBadge}>
-              <Ionicons name="construct" size={16} color={COLORS.navy} />
-            </View>
+            <Image
+              source={require('../../assets/icon.png')}
+              style={styles.siteIconImage}
+              resizeMode="cover"
+            />
             <View style={styles.siteInfo}>
               <View style={styles.siteNameRow}>
                 <Text style={styles.siteName} numberOfLines={1}>
@@ -319,13 +321,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
-  siteIconBadge: {
-    width: 34,
-    height: 34,
+  siteIconImage: {
+    width: 36,
+    height: 36,
     borderRadius: 10,
-    backgroundColor: '#FBBF24',
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   siteInfo: {
     flex: 1,

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -118,9 +119,11 @@ export function AuthScreen() {
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.brandBox}>
-            <View style={styles.logoBadge}>
-              <Ionicons name="construct" size={30} color={COLORS.navy} />
-            </View>
+            <Image
+              source={require('../../assets/icon.png')}
+              style={styles.logoImage}
+              resizeMode="cover"
+            />
             <Text style={styles.brandTitle}>Hariom Site Manager</Text>
             <Text style={styles.brandSub}>
               Cloud-synced construction logbook. Sign in from any phone to access your sites,
@@ -304,14 +307,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 20,
   },
-  logoBadge: {
-    width: 60,
-    height: 60,
-    borderRadius: 16,
-    backgroundColor: '#FBBF24',
-    alignItems: 'center',
-    justifyContent: 'center',
+  logoImage: {
+    width: 84,
+    height: 84,
+    borderRadius: 20,
     marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#334155',
   },
   brandTitle: {
     fontSize: 23,
